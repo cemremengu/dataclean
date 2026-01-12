@@ -199,6 +199,13 @@ func parseRetentionConfig(s string) (RetentionConfig, error) {
 	}, nil
 }
 
+// tableIdentifier converts a table name (optionally schema-qualified) to a pgx.Identifier
+// e.g., "logs" -> {"logs"}, "pm.logs" -> {"pm", "logs"}
+func tableIdentifier(table string) pgx.Identifier {
+	parts := strings.Split(table, ".")
+	return pgx.Identifier(parts)
+}
+
 func parseDuration(s string) (int, error) {
 	s = strings.ToLower(strings.TrimSpace(s))
 
@@ -244,9 +251,10 @@ func processTable(ctx context.Context, pool *pgxpool.Pool, retention RetentionCo
 	log.Printf("  Timestamp column: %s", retention.TimestampCol)
 
 	// Get count of rows to delete
+	tableIdent := tableIdentifier(retention.Table)
 	countQuery := fmt.Sprintf(
 		`SELECT COUNT(*) FROM %s WHERE %s < $1`,
-		pgx.Identifier{retention.Table}.Sanitize(),
+		tableIdent.Sanitize(),
 		pgx.Identifier{retention.TimestampCol}.Sanitize(),
 	)
 
@@ -289,8 +297,8 @@ func processTable(ctx context.Context, pool *pgxpool.Pool, retention RetentionCo
 				 WHERE %s < $1
 				 LIMIT $2
 			 )`,
-			pgx.Identifier{retention.Table}.Sanitize(),
-			pgx.Identifier{retention.Table}.Sanitize(),
+			tableIdent.Sanitize(),
+			tableIdent.Sanitize(),
 			pgx.Identifier{retention.TimestampCol}.Sanitize(),
 		)
 

@@ -54,3 +54,4 @@ Thumbs.db
 # Local build caches (sandbox-friendly Go runs)
 .gocache/
 .cache/
+dataclean
