@@ -47,9 +47,14 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Handle graceful shutdown
+	// Handle graceful shutdown in a separate goroutine
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		sig := <-sigChan
+		log.Printf("Received signal %v, shutting down gracefully...", sig)
+		cancel()
+	}()
 
 	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
 	if err != nil {
@@ -79,9 +84,7 @@ func main() {
 		select {
 		case <-ticker.C:
 			runCleanup(ctx, pool, cfg)
-		case sig := <-sigChan:
-			log.Printf("Received signal %v, shutting down gracefully...", sig)
-			cancel()
+		case <-ctx.Done():
 			log.Println("Shutdown complete")
 			return
 		}
@@ -313,6 +316,8 @@ func processTable(ctx context.Context, pool *pgxpool.Pool, retention RetentionCo
 		}
 
 		deleted += rowsAffected
+
+		log.Printf("  Deleted %d/%d rows so far", deleted, totalCount)
 
 		if cfg.Verbose {
 			elapsed := time.Since(startTime)
