@@ -2,17 +2,22 @@ package main
 
 import (
 	"context"
-	"flag"
 	"fmt"
 	"log"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/joho/godotenv"
 )
+
+var cleanupRunning atomic.Bool
 
 type RetentionConfig struct {
 	Table         string
@@ -25,17 +30,26 @@ type Config struct {
 	BatchSize   int
 	DryRun      bool
 	Verbose     bool
+	Interval    time.Duration
 	Retentions  []RetentionConfig
 }
 
 func main() {
-	cfg := parseFlags()
+	// Load .env file if present (ignore error if not found)
+	_ = godotenv.Load()
+
+	cfg := loadConfig()
 
 	if len(cfg.Retentions) == 0 {
-		log.Fatal("No retention configs provided. Use -retention flag")
+		log.Fatal("No retention configs provided. Set RETENTION env var")
 	}
 
-	ctx := context.Background()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Handle graceful shutdown
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 
 	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
 	if err != nil {
@@ -48,57 +62,119 @@ func main() {
 	}
 
 	log.Println("Connected to database")
+	log.Printf("Running cleanup every %s", cfg.Interval)
 
 	if cfg.DryRun {
 		log.Println("DRY RUN MODE - No data will be deleted")
 	}
 
-	for _, retention := range cfg.Retentions {
-		if err := processTable(ctx, pool, retention, cfg); err != nil {
-			log.Printf("Error processing table %s: %v", retention.Table, err)
+	// Run immediately on startup
+	runCleanup(ctx, pool, cfg)
+
+	// Schedule periodic runs
+	ticker := time.NewTicker(cfg.Interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			runCleanup(ctx, pool, cfg)
+		case sig := <-sigChan:
+			log.Printf("Received signal %v, shutting down gracefully...", sig)
+			cancel()
+			log.Println("Shutdown complete")
+			return
 		}
 	}
-
-	log.Println("Data cleanup completed")
 }
 
-func parseFlags() Config {
-	cfg := Config{}
+func runCleanup(ctx context.Context, pool *pgxpool.Pool, cfg Config) {
+	if !cleanupRunning.CompareAndSwap(false, true) {
+		log.Println("Cleanup already running, skipping this run")
+		return
+	}
+	defer cleanupRunning.Store(false)
 
-	flag.StringVar(&cfg.DatabaseURL, "db", os.Getenv("DATABASE_URL"), "PostgreSQL connection string")
-	flag.IntVar(&cfg.BatchSize, "batch", 10000, "Batch size for deletes")
-	flag.BoolVar(&cfg.DryRun, "dry-run", false, "Show what would be deleted without deleting")
-	flag.BoolVar(&cfg.Verbose, "verbose", false, "Enable verbose logging")
+	log.Println("Starting cleanup run...")
 
-	var retentionFlags multiFlag
-	flag.Var(&retentionFlags, "retention", "Retention config: table:column:duration (e.g., logs:timestamp:30d, events:created_at:1y)")
-
-	flag.Parse()
-
-	if cfg.DatabaseURL == "" {
-		log.Fatal("Database URL required. Use -db flag or DATABASE_URL env var")
+	for _, retention := range cfg.Retentions {
+		select {
+		case <-ctx.Done():
+			log.Println("Cleanup interrupted by shutdown")
+			return
+		default:
+			if err := processTable(ctx, pool, retention, cfg); err != nil {
+				log.Printf("Error processing table %s: %v", retention.Table, err)
+			}
+		}
 	}
 
-	for _, r := range retentionFlags {
-		rc, err := parseRetentionConfig(r)
-		if err != nil {
-			log.Fatalf("Invalid retention config '%s': %v", r, err)
+	log.Println("Cleanup run completed")
+}
+
+func loadConfig() Config {
+	cfg := Config{}
+
+	cfg.DatabaseURL = os.Getenv("DATABASE_URL")
+	if cfg.DatabaseURL == "" {
+		log.Fatal("DATABASE_URL environment variable is required")
+	}
+
+	cfg.BatchSize = getEnvInt("BATCH_SIZE", 10000)
+	cfg.DryRun = getEnvBool("DRY_RUN", false)
+	cfg.Verbose = getEnvBool("VERBOSE", false)
+
+	intervalStr := os.Getenv("INTERVAL")
+	if intervalStr == "" {
+		intervalStr = "1h"
+	}
+	interval, err := time.ParseDuration(intervalStr)
+	if err != nil {
+		log.Fatalf("Invalid INTERVAL value '%s': %v", intervalStr, err)
+	}
+	cfg.Interval = interval
+
+	// Parse RETENTION env var
+	// Format: table:column:duration,table:column:duration,...
+	retentionStr := os.Getenv("RETENTION")
+	if retentionStr != "" {
+		configs := strings.Split(retentionStr, ",")
+		for _, r := range configs {
+			r = strings.TrimSpace(r)
+			if r == "" {
+				continue
+			}
+			rc, err := parseRetentionConfig(r)
+			if err != nil {
+				log.Fatalf("Invalid retention config '%s': %v", r, err)
+			}
+			cfg.Retentions = append(cfg.Retentions, rc)
 		}
-		cfg.Retentions = append(cfg.Retentions, rc)
 	}
 
 	return cfg
 }
 
-type multiFlag []string
-
-func (m *multiFlag) String() string {
-	return strings.Join(*m, ", ")
+func getEnvInt(key string, defaultVal int) int {
+	val := os.Getenv(key)
+	if val == "" {
+		return defaultVal
+	}
+	i, err := strconv.Atoi(val)
+	if err != nil {
+		log.Printf("Warning: invalid %s value '%s', using default %d", key, val, defaultVal)
+		return defaultVal
+	}
+	return i
 }
 
-func (m *multiFlag) Set(value string) error {
-	*m = append(*m, value)
-	return nil
+func getEnvBool(key string, defaultVal bool) bool {
+	val := os.Getenv(key)
+	if val == "" {
+		return defaultVal
+	}
+	val = strings.ToLower(val)
+	return val == "true" || val == "1" || val == "yes"
 }
 
 func parseRetentionConfig(s string) (RetentionConfig, error) {
@@ -196,6 +272,14 @@ func processTable(ctx context.Context, pool *pgxpool.Pool, retention RetentionCo
 	startTime := time.Now()
 
 	for deleted < totalCount {
+		// Check for context cancellation
+		select {
+		case <-ctx.Done():
+			log.Printf("  Interrupted: deleted %d/%d rows before shutdown", deleted, totalCount)
+			return ctx.Err()
+		default:
+		}
+
 		// Use a subquery with LIMIT for batch deletion
 		// This is more efficient than OFFSET for large deletes
 		deleteQuery := fmt.Sprintf(
